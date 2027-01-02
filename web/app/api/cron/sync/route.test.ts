@@ -12,6 +12,11 @@ vi.mock("hevy2garmin", async (importOriginal) => ({
   acquireSyncLock: async () => ({ key: "sync", token: "t", release: async () => {} }),
 }));
 
+const later = vi.hoisted(() => [] as Array<() => unknown>);
+vi.mock("next/server", async (orig) => ({ ...(await orig<object>()), after: (work: () => unknown) => void later.push(work) }));
+const pushAfterWorkout = vi.hoisted(() => vi.fn());
+vi.mock("@/lib/gym-plan", () => ({ pushAfterWorkout }));
+
 import { GET } from "./route";
 
 function req(headers: Record<string, string> = {}): Request {
@@ -19,6 +24,7 @@ function req(headers: Record<string, string> = {}): Request {
 }
 
 beforeEach(() => {
+  later.length = 0;
   vi.clearAllMocks();
   delete process.env.CRON_SECRET;
   delete process.env.GITHUB_PAT;
@@ -37,20 +43,23 @@ describe("GET /api/cron/sync", () => {
     process.env.CRON_SECRET = "s3cret";
     const res = await GET(req({ authorization: "Bearer nope" }));
     expect(res.status).toBe(401);
+    expect(later).toEqual([]);
   });
 
-  it("correct Bearer + GITHUB_PAT/REPO → dispatches, no engine loop", async () => {
+  it("a saved GitHub token changes nothing, the sync runs here", async () => {
     process.env.CRON_SECRET = "s3cret";
     process.env.GITHUB_PAT = "pat";
     process.env.GITHUB_REPO = "drkostas/hevy2garmin";
     const fetchMock = vi.fn(async (..._a: unknown[]) => new Response(null, { status: 204 }));
     vi.stubGlobal("fetch", fetchMock);
+    syncOneWorkout.mockResolvedValueOnce({ status: "none" });
     const res = await GET(req({ authorization: "Bearer s3cret" }));
     const json = await res.json();
     expect(res.status).toBe(200);
-    expect(json.mode).toBe("dispatch");
-    expect(json.triggered).toBe(true);
-    expect(syncOneWorkout).not.toHaveBeenCalled();
+    expect(json.mode).toBe("inline");
+    expect(syncOneWorkout).toHaveBeenCalledTimes(1);
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(later).toEqual([pushAfterWorkout]);
   });
 
   it("correct Bearer + no PAT → inline loop until none, counts synced", async () => {
@@ -67,7 +76,7 @@ describe("GET /api/cron/sync", () => {
     expect(json.synced).toBe(1);
     // Unattended, so it waits out the grace period rather than beating the
     // watch's own activity to Garmin.
-    expect(syncOneWorkout).toHaveBeenCalledWith(expect.anything(), { dryRun: false, respectGrace: true });
+    expect(syncOneWorkout).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ dryRun: false, respectGrace: true }));
   });
 
   it("stops when a deferred workout comes back, instead of repeating it up to the cap", async () => {
@@ -92,5 +101,18 @@ describe("GET /api/cron/sync", () => {
     const json = await (await GET(req({ authorization: "Bearer s3cret" }))).json();
     expect(json.ran).toBe(3);
     expect(json.synced).toBe(2);
+  });
+
+  it("goes on behind a workout that waits for the watch", async () => {
+    process.env.CRON_SECRET = "s3cret";
+    // As the engine does: the first workout that the run does not ask to pass over.
+    syncOneWorkout.mockImplementation(async (_sql: unknown, o: { skipHevyIds: ReadonlySet<string> }) => {
+      if (!o.skipHevyIds.has("new")) return { status: "deferred", dedupDecision: "waiting_for_watch", workout: { hevy_id: "new" } };
+      if (!o.skipHevyIds.has("old")) return { status: "synced", workout: { hevy_id: "old" } };
+      return { status: "none" };
+    });
+    const json = await (await GET(req({ authorization: "Bearer s3cret" }))).json();
+    expect(json.ran).toBe(2);
+    expect(json.synced).toBe(1);
   });
 });
